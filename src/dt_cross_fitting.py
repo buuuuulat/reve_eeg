@@ -60,6 +60,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset, Subset
 from tqdm import tqdm
 
+import training_plots
 from configs.resolver import register_resolvers
 from downstream_tasks.dataloaders import LMDBDataset
 from dt import FREQ, classifier_dropout, dtype_map, set_stage_dropout, train_one_epoch
@@ -403,6 +404,10 @@ def train_stage(  # noqa: PLR0913
         )
         val_metrics = evaluate(og_model, val_loader, config)
         score = val_metrics[selection_metric]
+        # train subset in eval mode: the train/val gap per epoch shows overfitting (only for plots, not for selection)
+        train_metrics = (
+            evaluate(og_model, tracker["train_eval_loader"], config) if tracker.get("train_eval_loader") else {}
+        )
 
         if score > best_stage_val:
             best_stage_val, patience = score, 0
@@ -411,12 +416,20 @@ def train_stage(  # noqa: PLR0913
 
         if score > tracker["best_score"]:
             tracker.update(best_score=score, best_epoch=epoch, best_stage=stage_name, best_val_metrics=val_metrics)
+            tracker["best_history_index"] = len(tracker["history"])
             if idr_torch.is_master:
                 tracker["best_state"] = cpu_state_dict(og_model)
 
         lr_curr = optimizer.param_groups[0]["lr"]
         tracker["history"].append(
-            {"stage": stage_name, "epoch": epoch, "train_loss": train_loss, "lr": lr_curr, **val_metrics},
+            {
+                "stage": stage_name,
+                "epoch": epoch,
+                "train_loss": train_loss,
+                "lr": lr_curr,
+                **{f"val_{k}": v for k, v in val_metrics.items()},
+                **{f"train_{k}": v for k, v in train_metrics.items()},
+            },
         )
         print(
             f"[{tracker['tag']}] Stage {stage_name} | epoch {epoch:3d} | train_loss {train_loss:.4f} | "
@@ -453,8 +466,15 @@ def train_teacher(  # noqa: PLR0913
         "best_stage": None,
         "best_val_metrics": None,
         "best_state": None,
+        "best_history_index": None,
         "history": [],
+        "train_eval_loader": None,
     }
+    n_train_eval = int(args.cross_fitting.get("plots_train_samples", 0) or 0) if args.cross_fitting.save_plots else 0
+    if n_train_eval > 0:
+        rng = np.random.default_rng(args.seed * 1000 + fold)
+        sub = np.sort(rng.choice(train_idx, min(n_train_eval, len(train_idx)), replace=False))
+        tracker["train_eval_loader"] = make_loader(train_ds, sub, args.task.data_loader.batch_size, False, args)
 
     model: ReveClassifier | DDP = og_model
     for mode in modes:
@@ -470,7 +490,13 @@ def train_teacher(  # noqa: PLR0913
 
         if args.cross_fitting.checkpoint_scope == "last_stage":
             # as in dt.py: the best checkpoint is searched within the last stage only (lp+ft -> best of ft)
-            tracker.update(best_score=-float("inf"), best_epoch=None, best_stage=None, best_val_metrics=None)
+            tracker.update(
+                best_score=-float("inf"),
+                best_epoch=None,
+                best_stage=None,
+                best_val_metrics=None,
+                best_history_index=None,
+            )
             tracker["best_state"] = None
 
         if idr_torch.size > 1:
@@ -497,7 +523,16 @@ def train_teacher(  # noqa: PLR0913
             og_model.load_state_dict(tracker["best_state"])
     if idr_torch.is_master:
         tracker["best_state"] = None  # free memory, the weights are in og_model now
+    tracker["train_eval_loader"] = None
     return tracker
+
+
+def safe_plot(fn, *args, **kwargs):
+    """Plots are diagnostics: a plotting error must never kill a training run."""
+    try:
+        fn(*args, **kwargs)
+    except Exception as e:  # noqa: BLE001
+        print(f"WARNING: plot {getattr(fn, '__name__', fn)} failed: {e!r}")
 
 
 # FOLDS
@@ -800,6 +835,11 @@ def write_readme(path: str, manifest: dict):
         )
     else:
         lines.append("- soft labels npz — not saved (save_soft_labels=false)")
+    if out.get("plots"):
+        lines.append(
+            "- `plots/fold_<i>/{learning_curves,calibration}.png`, `history.csv` — per-teacher diagnostics; "
+            "`plots/soft_labels_calibration.png` — final soft labels",
+        )
     lines += [
         "- `manifest.json` — all of the above in machine-readable form, `config.yaml` — resolved config",
         "",
@@ -858,6 +898,13 @@ def main(args: DictConfig):  # noqa: C901, PLR0912, PLR0915
         )
     else:
         print(f"Auto temperature: OFF -> fixed T={cf.temperature} (cross_fitting.temperature)")
+    if cf.save_plots:
+        print(
+            f"Plots: ON  -> <run_dir>/plots (per-epoch train subset: {cf.plots_train_samples} samples). "
+            "Disable with cross_fitting.save_plots=false",
+        )
+    else:
+        print("Plots: OFF")
     if not (cf.save_soft_labels or cf.save_dataset):
         print("WARNING: save_soft_labels=false and save_dataset=false -> soft labels will NOT be saved anywhere")
 
@@ -875,7 +922,7 @@ def main(args: DictConfig):  # noqa: C901, PLR0912, PLR0915
     run_dir = broadcast_object(run_dir)
     assert run_dir is not None
     run_name = os.path.basename(run_dir)
-    models_dir, data_dir = pjoin(run_dir, "models"), pjoin(run_dir, "data")
+    models_dir, data_dir, plots_dir = pjoin(run_dir, "models"), pjoin(run_dir, "data"), pjoin(run_dir, "plots")
     dataset_name = cf.dataset_name or f"{task_key}_oof_soft_k{k}"
 
     if idr_torch.is_master:
@@ -1017,6 +1064,28 @@ def main(args: DictConfig):  # noqa: C901, PLR0912, PLR0915
             print(f"[fold {fold}] val:      {fmt_metrics(fold_entry['val_metrics'])}")
             print(f"[fold {fold}] test:     {fmt_metrics(fold_entry['test_metrics'])}")
 
+            if cf.save_plots:
+                fold_plot_dir = pjoin(plots_dir, f"fold_{fold}")
+                os.makedirs(fold_plot_dir, exist_ok=True)
+                training_plots.save_history_csv(tracker["history"], pjoin(fold_plot_dir, "history.csv"))
+                safe_plot(
+                    training_plots.plot_learning_curves,
+                    tracker["history"],
+                    pjoin(fold_plot_dir, "learning_curves.png"),
+                    f"{run_name} · fold {fold}: learning curves (train = {cf.plots_train_samples} train-fold samples)",
+                    tracker["best_history_index"] if tracker["checkpoint"] == "best" else len(tracker["history"]) - 1,
+                )
+                safe_plot(
+                    training_plots.plot_calibration,
+                    {
+                        "held-out (train)": {"probs": softmax(ho_logits), "labels": ho_labels},
+                        "val": {"probs": softmax(val_logits_all[fold]), "labels": val_labels},
+                        "test": {"probs": softmax(test_logits_all[fold]), "labels": test_labels},
+                    },
+                    pjoin(fold_plot_dir, "calibration.png"),
+                    f"{run_name} · fold {fold}: teacher calibration (T=1)",
+                )
+
             if cf.save_teachers:
                 fold_dir = pjoin(models_dir, f"fold_{fold}")
                 os.makedirs(fold_dir, exist_ok=True)
@@ -1081,6 +1150,29 @@ def main(args: DictConfig):  # noqa: C901, PLR0912, PLR0915
         }
         for name, m in manifest["results"].items():
             print(f"[{name}] {fmt_metrics(m)}, entropy={m['mean_entropy_normalized']:.4f}")
+
+        if cf.save_plots:
+            safe_plot(
+                training_plots.plot_calibration,
+                {
+                    "train OOF": {"probs": softmax(oof_logits), "probs_t": oof_probs, "labels": train_labels},
+                    "val ensemble": {
+                        "probs": np.mean([softmax(lg) for lg in val_logits_all], axis=0),
+                        "probs_t": val_probs,
+                        "labels": val_labels,
+                    },
+                    "test ensemble": {
+                        "probs": np.mean([softmax(lg) for lg in test_logits_all], axis=0),
+                        "probs_t": test_probs,
+                        "labels": test_labels,
+                    },
+                },
+                pjoin(plots_dir, "soft_labels_calibration.png"),
+                f"{run_name}: soft labels calibration",
+                T,
+            )
+            manifest["outputs"]["plots"] = "plots"
+            print(f"Plots saved to {plots_dir}")
 
         val_ids, _ = get_sample_ids(val_ds)
         test_ids, _ = get_sample_ids(test_ds)

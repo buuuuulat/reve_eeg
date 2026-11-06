@@ -129,6 +129,8 @@ torchrun --nproc_per_node=1 src/dt_cross_fitting.py task=physio training_mode=lp
 | `save_soft_labels` | `true` | сохранять soft labels в `data/soft_labels/*.npz` (основной результат) |
 | `save_dataset` | `false` | дополнительно сохранять полную копию LMDB с soft labels в каждой записи (только для `LMDBDataset`) |
 | `soft_label_val_test` | `true` | писать ли val/test soft labels (ансамбль) в копию LMDB; в `.npz` они есть всегда |
+| `save_plots` | `true` | графики диагностики в `plots/`: по каждому фолду кривые обучения и калибровка, плюс калибровка итоговых soft labels |
+| `plots_train_samples` | `1024` | на скольких семплах train-фолдов каждую эпоху считать метрики в eval-режиме (для кривых train против val); `0` = не считать |
 | `output_root` | `runs/cross_fitting` | корневая папка прогонов (относительно места запуска) |
 | `run_name` | `null` | имя прогона; `null` = `<task>_<training_mode>_<K>fold_seed<seed>`, например `physio_lp_5fold_seed42` |
 | `dataset_name` | `null` | имя папки датасета; `null` = `<task>_oof_soft_k<K>` |
@@ -167,6 +169,12 @@ runs/cross_fitting/physio_lp_5fold_seed42/
 ├── manifest.json                всё то же в машиночитаемом виде (обновляется после каждого фолда)
 ├── config.yaml                  полностью разрешённый конфиг
 ├── train.log                    лог
+├── plots/                       при save_plots=true
+│   ├── fold_<i>/
+│   │   ├── learning_curves.png  loss / NLL, balanced acc, уверенность и переуверенность train и val, LR по эпохам
+│   │   ├── calibration.png      held-out / val / test: reliability diagram и уверенность верных и ошибок
+│   │   └── history.csv          все метрики по эпохам
+│   └── soft_labels_calibration.png  итоговые метки: OOF и ансамбли val/test при T=1 и подобранной T
 ├── models/
 │   └── fold_<i>/
 │       ├── teacher.pth          state_dict ReveClassifier (тот же формат, что model_best.pth в dt.py)
@@ -263,6 +271,20 @@ model.load_state_dict(torch.load("runs/cross_fitting/physio_lp_5fold_seed42/mode
   WARNING: значит, OOF-предсказания почти не несут информации.
 - **`norm. entropy`**: энтропия, нормированная на `log(C)`, от 0 (one-hot) до 1 (равномерное распределение).
 - **held-out по фолдам**: сильный разброс между фолдами говорит о том, что фолды неоднородны по субъектам.
+
+### Графики
+
+Модуль `src/training_plots.py` отдельный: `dt_cross_fitting.py` вызывает его при `save_plots=true`. Ошибка
+построения графика печатается как WARNING и не прерывает обучение. Переобучение выглядит так: train-кривые
+balanced acc и уверенности уходят к 1, val остаётся на месте, а переуверенность val (mean max prob − accuracy)
+растёт. Тот же модуль работает и как CLI для обычных прогонов `dt.py`, без правок `dt.py`:
+
+```bash
+uv run python src/training_plots.py outputs/<run>/seed0 --log logs/<run>_seed0.log
+```
+
+Для `dt.py` кривые строятся только по тому, что он печатает: train loss, val balanced acc, test при лучшем
+val, LR. Уверенность и калибровка считаются один раз, по итоговому `model_best.pth` на train/val/test.
 
 ## Отличия от `dt.py` и ограничения
 

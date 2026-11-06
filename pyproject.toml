@@ -15,6 +15,7 @@ dependencies = [
     "idr-torch>=2.4.0",
     "linear-attention-transformer>=0.19.1",
     "lmdb>=1.6.2",
+    "matplotlib>=3.10.8",
     "mne>=1.9.0",
     "omegaconf>=2.3.0",
     "moabb>=1.4.3",

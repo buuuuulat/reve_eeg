@@ -39,6 +39,11 @@ cross_fitting:
   # not modified by cross-fitting, so this is all that is needed for distillation.
   save_soft_labels: true
   save_dataset: false # data/<dataset_name>/ : full LMDB copy with soft labels in every record (LMDBDataset only)
+  # plots/: per fold learning curves (loss, balanced acc, confidence, overconfidence, LR) and calibration
+  # (reliability diagram + confidence histogram), plus soft_labels_calibration.png for the final labels
+  save_plots: true
+  # per-epoch eval on a fixed random subset of the train folds (eval mode) to show the train/val gap; 0 = off
+  plots_train_samples: 1024
 
   # ---- where to save ----
   output_root: runs/cross_fitting
