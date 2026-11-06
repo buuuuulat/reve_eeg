@@ -1,0 +1,47 @@
+# Config for src/dt_cross_fitting.py.
+# Inherits everything from config_dt.yaml (same CLI: task=..., training_mode=..., pretrained_path=..., etc.)
+# and adds the `cross_fitting` section.
+defaults:
+  - config_dt
+  - _self_
+  - override hydra/job_logging: stdout # the script writes its own log into the run directory
+
+cross_fitting:
+  # ---- folds (built ONLY from the train split) ----
+  n_folds: 5
+  group_by: subject # subject: no subject in both train folds and held-out fold | sample: plain per-sample folds
+  # Regex with one capture group applied to the sample id (LMDB key / file name) to extract the subject id.
+  # null -> auto-detection (PhysioNet-MI "S001R04-12" -> "S001", generic: strip extension and trailing "-12"/"_3").
+  group_regex: null
+  stratify: true # StratifiedGroupKFold / StratifiedKFold instead of GroupKFold / KFold
+  fold_seed: ${seed}
+
+  # ---- teachers ----
+  selection_metric: balanced_acc # val metric used for early stopping / best checkpoint (as in dt.py)
+  teacher_checkpoint: best # best: best-by-val weights predict the held-out fold | last: final weights
+
+  # ---- soft labels ----
+  temperature: 1.0 # soft_label = softmax(logits / T). Raw logits are always stored as well.
+  # val/test always get ensemble soft labels (mean over the K teachers) in data/soft_labels/*.npz;
+  # this flag only controls whether they are also written into the optional LMDB copy (save_dataset=true)
+  soft_label_val_test: true
+
+  # ---- what to save ----
+  save_teachers: true # models/fold_<i>/teacher.pth
+  # data/soft_labels/*.npz : soft labels only (ids = LMDB keys, labels, logits, probs). The dataset itself is
+  # not modified by cross-fitting, so this is all that is needed for distillation.
+  save_soft_labels: true
+  save_dataset: false # data/<dataset_name>/ : full LMDB copy with soft labels in every record (LMDBDataset only)
+
+  # ---- where to save ----
+  output_root: runs/cross_fitting
+  run_name: null # null -> "<task>_<training_mode>_<k>fold_seed<seed>"
+  dataset_name: null # null -> "<task>_oof_soft_k<k>"
+  overwrite: false # false: existing run dir is kept and a new one "<run_name>_v2", "_v3", ... is created
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+  job:
+    chdir: false
