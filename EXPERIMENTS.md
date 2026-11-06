@@ -109,7 +109,7 @@ run physio_mixup_last_ft10_wd005 task.fine_tuning.n_epochs=10 \
   Overfitting shows as train acc ≈ 1 and conf ≈ 1 while val acc stays low and val overconfidence > 0.
   Re-plot any finished run: `uv run python src/training_plots.py outputs/<name>/seed0 --log logs/<name>_seed0.log`.
 
-**Results (RTX 5090, `runs/big_train_results/`).** Balanced accuracy mean ± std;
+**Results (RTX 5090, `runs/other/big_train_results`).** Balanced accuracy mean ± std;
 train acc, val confidence (mean max prob), val NLL and T (fitted on val) at T=1 from `model_best.pth`.
 
 | run | test | val | train acc | val conf | val NLL | T |
@@ -139,7 +139,7 @@ train acc, val confidence (mean max prob), val NLL and T (fitted on val) at T=1 
 - [ ] Isolate the head: `pooling=last` without mixup (`run physio_last_ft10 task.fine_tuning.n_epochs=10
   task.classifier.pooling=last`).
 
-### 2. Cross-fitting teachers
+### 2. Cross-fitting teachers (done)
 
 Config d), 5 folds by subject, seeds 0–2 (`src/dt_cross_fitting.py`); then average the OOF probs over the seeds.
 Teachers start from the pretrained REVE (`hf:brain-bzh/reve-base`), never from the `dt.py` checkpoints above:
@@ -162,5 +162,24 @@ done
   soft-label quality), `models/fold_<i>/teacher.pth`, `plots/`, and `data/soft_labels/train_oof.npz`:
   `ids` (= LMDB keys), `labels`, `logits`, `probs` (= softmax(logits / T), T fitted on the OOF logits), `fold`.
   Join by key: `soft = dict(zip(z["ids"].tolist(), z["probs"]))`.
+
+**Results (2026-11-06, done, `runs/cross-fitting/`).** ~21 min per seed (5 teachers) on RTX 5090.
+
+| | seed 0 | seed 1 | seed 2 | avg of 3 seeds |
+|---|---|---|---|---|
+| teachers test bal_acc (5 folds) | 0.645 | 0.624 | 0.634 | 0.634 ± 0.022 (15 teachers) |
+| fitted T | 1.04 | 1.02 | 0.92 | |
+| `train_oof` acc / NLL | 0.652 / 0.913 | 0.630 / 0.949 | 0.644 / 0.914 | **0.671 / 0.861** |
+| `train_oof` mean max prob | 0.649 | 0.626 | 0.642 | 0.606 |
+| test ensemble bal_acc (teachers) | 0.662 | 0.676 | 0.666 | **0.677** (15 teachers) |
+
+- Teachers trained on 80% of train are ~0.016 below config d) (0.650): acceptable, keep K=5.
+- OOF labels are calibrated without help (T ≈ 1, confidence ≈ accuracy) and far from one-hot
+  (normalized entropy ~0.66). Teacher checkpoints: train-subset acc 0.85 vs val 0.58.
+- Seeds disagree a lot (argmax agreement 0.71), so averaging pays off: OOF acc 0.65 → 0.67, NLL 0.91 → 0.86.
+  The average is slightly underconfident (conf 0.61 < acc 0.67): sharpening with T = 0.78 on its log-probs
+  (fitted on train OOF) gives NLL 0.844.
+- The 15-teacher ensemble reaches 0.677 on test vs 0.650 for a single full-data model: a target for the student.
+- 2 of 70 subjects have OOF acc < 0.4 (one at chance level): their soft labels are close to noise.
 
 ### 3. Student distillation on `train_oof`, compared with config d) over ≥3 seeds

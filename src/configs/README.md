@@ -12,6 +12,8 @@ Hydra composes one final config from:
 ### Entry points and root configs
 - `src/train.py` uses `config_train.yaml`
 - `src/dt.py`, `src/dt_opt.py`, `src/eval_dt.py` use `config_dt.yaml`
+- `src/dt_cross_fitting.py` uses `config_dt_cross_fitting.yaml`: it inherits `config_dt.yaml`, adds the
+  `cross_fitting` section and sets `hydra.job.chdir: false` (outputs go to `runs/cross_fitting/<run_name>/`)
 
 All these scripts are decorated with `@hydra.main(..., config_path="configs")`, so group names refer to this folder.
 
