@@ -17,3 +17,6 @@ data/
 
 # cross-fitting outputs (teachers, soft-label datasets)
 runs/
+
+# Hugging Face cache (REVE weights, electrode positions)
+.cache/

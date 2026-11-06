@@ -337,7 +337,8 @@ def main(args):  # noqa: C901, PLR0912, PLR0915
         print(f"Loading encoder from Hugging Face: {model_id}")
         encoder, cls_query_token = REVE.from_pretrained(
             model_id,
-            cache_dir=args.get("cache_dir", ".cache"),
+            # relative to the launch dir, not to the Hydra run dir (one shared cache for all runs)
+            cache_dir=hydra.utils.to_absolute_path(args.get("cache_dir", ".cache")),
         )
 
     else:

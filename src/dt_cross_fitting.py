@@ -227,7 +227,10 @@ def build_model(args: DictConfig) -> ReveClassifier:
     if args.pretrained_path and "hf:" in args.pretrained_path:
         model_id = args.pretrained_path.split("hf:")[-1]
         print(f"Loading encoder from Hugging Face: {model_id}")
-        encoder, cls_query_token = REVE.from_pretrained(model_id, cache_dir=args.get("cache_dir", ".cache"))
+        encoder, cls_query_token = REVE.from_pretrained(
+            model_id,
+            cache_dir=hydra.utils.to_absolute_path(args.get("cache_dir", ".cache")),
+        )
     else:
         backbone_args = SimpleNamespace(
             embed_dim=args.encoder.transformer.embed_dim,

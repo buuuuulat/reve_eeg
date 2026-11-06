@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 
+import hydra
 import numpy as np
 import torch
 from transformers import AutoModel
@@ -13,7 +14,7 @@ def _get_position_model():
         "brain-bzh/reve-positions",
         trust_remote_code=True,
         dtype="auto",
-        cache_dir=".cache",
+        cache_dir=hydra.utils.to_absolute_path(".cache"),  # launch dir, not the Hydra run dir
     )
 
 
