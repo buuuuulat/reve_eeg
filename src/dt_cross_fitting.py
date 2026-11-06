@@ -52,6 +52,7 @@ import torch
 import torch.distributed as dist
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf
+from scipy.optimize import minimize_scalar
 from sklearn.metrics import average_precision_score, balanced_accuracy_score, cohen_kappa_score, f1_score, roc_auc_score
 from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
 from torch import nn
@@ -61,7 +62,7 @@ from tqdm import tqdm
 
 from configs.resolver import register_resolvers
 from downstream_tasks.dataloaders import LMDBDataset
-from dt import FREQ, dtype_map, train_one_epoch
+from dt import FREQ, classifier_dropout, dtype_map, set_stage_dropout, train_one_epoch
 from models.classifier import ReveClassifier
 from models.encoder import REVE
 from utils.model_utils import (
@@ -180,6 +181,21 @@ def softmax(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
     return e / e.sum(axis=1, keepdims=True)
 
 
+def nll_at_temperature(logits: np.ndarray, labels: np.ndarray, temperature: float) -> float:
+    probs = softmax(logits, temperature)
+    return float(-np.log(probs[np.arange(len(labels)), labels] + 1e-12).mean())
+
+
+def fit_temperature(logits: np.ndarray, labels: np.ndarray) -> float:
+    """Temperature scaling: T minimizing the NLL of softmax(logits / T), searched in log-space on [0.05, 150]."""
+    res = minimize_scalar(
+        lambda log_t: nll_at_temperature(logits, labels, float(np.exp(log_t))),
+        bounds=(np.log(0.05), np.log(150.0)),
+        method="bounded",
+    )
+    return float(np.exp(res.x))
+
+
 def loader_kwargs(args: DictConfig) -> dict:
     kw = OmegaConf.to_container(args.loader, resolve=True)
     assert isinstance(kw, dict)
@@ -248,7 +264,7 @@ def build_model(args: DictConfig) -> ReveClassifier:
     model = ReveClassifier(
         encoder=encoder,
         n_classes=args.task.classifier.n_classes,
-        dropout=args.get("dropout", 0.0),
+        dropout=classifier_dropout(args),
         pooling=args.task.classifier.pooling,
         out_shape=out_shape,
     )
@@ -350,7 +366,7 @@ def train_stage(  # noqa: PLR0913
     """
     device = config.trainer.device
     dtype_str = config.trainer.get("torch_dtype", "fp32")
-    scaler = torch.amp.GradScaler(device="cuda", enabled="cuda" in device and "16" in dtype_str)
+    scaler = torch.amp.GradScaler(device="cuda", enabled="cuda" in device and dtype_str in ("fp16", "float16"))
     criterion = nn.CrossEntropyLoss()
     selection_metric = config.cross_fitting.selection_metric
 
@@ -450,6 +466,12 @@ def train_teacher(  # noqa: PLR0913
             print(">>> Setup Fine-Tuning (FT)")
             unfreeze_model(og_model)
             current_cfg = args.task.fine_tuning
+        print(f"Head dropout for stage {mode}: {set_stage_dropout(og_model, current_cfg, args)}")
+
+        if args.cross_fitting.checkpoint_scope == "last_stage":
+            # as in dt.py: the best checkpoint is searched within the last stage only (lp+ft -> best of ft)
+            tracker.update(best_score=-float("inf"), best_epoch=None, best_stage=None, best_val_metrics=None)
+            tracker["best_state"] = None
 
         if idr_torch.size > 1:
             model = DDP(og_model, device_ids=[idr_torch.local_rank], find_unused_parameters=mode == "lp")
@@ -463,7 +485,7 @@ def train_teacher(  # noqa: PLR0913
             batch_size,
             shuffle=True,
             args=args,
-            seed=args.task.data_loader.seed + fold,
+            seed=args.task.data_loader.seed * 1000 + fold,
         )
         train_stage(args, current_cfg, model, train_loader, val_loader, mode, tracker)
 
@@ -539,6 +561,12 @@ def get_labels(dataset: Dataset) -> np.ndarray:
     out = np.empty(len(dataset), dtype=np.int64)  # type: ignore[arg-type]
     for i in tqdm(range(len(out)), desc="reading train labels", disable=not idr_torch.is_master):
         out[i] = int(np.asarray(dataset[i]["label"]).reshape(-1)[0])
+    # LMDBDataset opens its environment lazily on first read. Close it so that DataLoader workers forked later
+    # open their own environment: an LMDB environment must not be used after fork().
+    db = getattr(dataset, "db", None)
+    if db is not None:
+        db.close()
+        dataset.db = None  # type: ignore[attr-defined]
     return out
 
 
@@ -675,6 +703,11 @@ def make_payload(keys, logits, probs, folds, groups, source) -> dict[str, dict]:
 
 def write_readme(path: str, manifest: dict):
     cf = manifest["cross_fitting"]
+    temp = manifest.get("temperature")
+    if temp:
+        temp_str = f"T={temp['value']:.3f} ({'auto: fitted on OOF logits' if temp['auto'] else 'fixed'})"
+    else:
+        temp_str = "T=auto (fitted at the end of the run)" if cf["auto_temperature"] else f"T={cf['temperature']}"
     lines = [
         f"# Cross-fitting run `{manifest['run_name']}`",
         "",
@@ -689,8 +722,8 @@ def write_readme(path: str, manifest: dict):
             f"{manifest['n_train_groups']} groups)"
         ),
         (
-            f"- teacher checkpoint: `{cf['teacher_checkpoint']}` by val `{cf['selection_metric']}`; "
-            f"soft labels: softmax(logits / T), T={cf['temperature']}"
+            f"- teacher checkpoint: `{cf['teacher_checkpoint']}` by val `{cf['selection_metric']}` "
+            f"(scope: `{cf['checkpoint_scope']}`); soft labels: softmax(logits / T), {temp_str}"
         ),
         f"- git: `{manifest['git_commit']}`",
         "",
@@ -814,6 +847,17 @@ def main(args: DictConfig):  # noqa: C901, PLR0912, PLR0915
         raise ValueError(f"cross_fitting.teacher_checkpoint must be 'best' or 'last', got {cf.teacher_checkpoint!r}")
     if cf.temperature <= 0:
         raise ValueError("cross_fitting.temperature must be > 0")
+    if cf.checkpoint_scope not in ("last_stage", "all_stages"):
+        raise ValueError(
+            f"cross_fitting.checkpoint_scope must be 'last_stage' or 'all_stages', got {cf.checkpoint_scope!r}",
+        )
+    if cf.auto_temperature:
+        print(
+            "Auto temperature: ON  -> T will be fitted on the out-of-fold logits (min NLL vs true train labels) "
+            "and used for all soft labels. Disable with cross_fitting.auto_temperature=false",
+        )
+    else:
+        print(f"Auto temperature: OFF -> fixed T={cf.temperature} (cross_fitting.temperature)")
     if not (cf.save_soft_labels or cf.save_dataset):
         print("WARNING: save_soft_labels=false and save_dataset=false -> soft labels will NOT be saved anywhere")
 
@@ -1003,7 +1047,27 @@ def main(args: DictConfig):  # noqa: C901, PLR0912, PLR0915
         if (oof_fold < 0).any():
             raise RuntimeError(f"{(oof_fold < 0).sum()} train samples got no out-of-fold prediction")
 
-        T = float(cf.temperature)
+        nll_t1 = nll_at_temperature(oof_logits, train_labels, 1.0)
+        if cf.auto_temperature:
+            T = fit_temperature(oof_logits, train_labels)
+            if not 0.06 < T < 140.0:
+                print(
+                    f"WARNING: fitted T={T:.3f} is at the search bound [0.05, 150]: the OOF predictions carry almost "
+                    "no information (T -> inf) or are degenerate. Check the held-out metrics of the teachers.",
+                )
+            print(
+                f"Auto temperature: fitted T={T:.3f} on OOF logits (OOF NLL {nll_t1:.4f} at T=1 -> "
+                f"{nll_at_temperature(oof_logits, train_labels, T):.4f} at T={T:.3f})",
+            )
+        else:
+            T = float(cf.temperature)
+            print(f"Fixed temperature T={T} (OOF NLL at T=1: {nll_t1:.4f})")
+        manifest["temperature"] = {
+            "auto": bool(cf.auto_temperature),
+            "value": T,
+            "oof_nll_at_T1": nll_t1,
+            "oof_nll_at_T": nll_at_temperature(oof_logits, train_labels, T),
+        }
         oof_probs = softmax(oof_logits, T).astype(np.float32)
         # Ensemble = mean of the teachers' probabilities (and mean logits for re-softening).
         val_probs = np.mean([softmax(lg, T) for lg in val_logits_all], axis=0).astype(np.float32)

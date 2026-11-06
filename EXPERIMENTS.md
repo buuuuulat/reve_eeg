@@ -59,10 +59,27 @@ done
 Вывод: на train модель сильно переобучается (0.994), предсказания там почти one-hot и как soft labels для
 дистилляции бесполезны. Отсюда cross-fitting (`src/dt_cross_fitting.py`, см. `src/CROSS_FITTING.md`).
 
+Калибровка этого же чекпойнта (T подобрана по NLL на val):
+
+| сплит | T | acc | mean max prob | max prob на ошибках | NLL | ECE |
+|---|---|---|---|---|---|---|
+| val | 1 | 0.577 | 0.948 | 0.923 | 5.13 | 0.371 |
+| val | 13 | 0.577 | 0.561 | 0.484 | 1.04 | 0.025 |
+| test | 1 | 0.633 | 0.954 | 0.922 | 4.26 | 0.321 |
+| test | 13 | 0.633 | 0.574 | 0.476 | 0.95 | 0.060 |
+
+Вывод: сеть сильно переуверена и на новых субъектах (71% предсказаний на val с max prob > 0.99), так что
+без температуры даже OOF-метки будут почти one-hot. В cross-fitting T теперь подбирается автоматически.
+
+**Важно:** baseline выше получен до исправлений в `dt.py` (GradScaler при fp16 был фактически выключен,
+dropout головы всегда 0). С текущим кодом обучение идёт иначе, поэтому baseline нужно перезапустить.
+
 ---
 
 ## TODO
 
+- [ ] Перезапустить baseline (10 сидов, те же команды) на исправленном `dt.py`: GradScaler при fp16 и dropout
+  из task-конфига (physio: lp 0.1, ft 0.5). Сравнить с 0.621 ± 0.016, отдельно проверить разрыв со статьёй (0.648).
 - [ ] Cross-fitting с теми же параметрами (lp+ft, `task.fine_tuning.n_epochs=20`), 5 фолдов, сиды 0–2:
 
 ```bash
@@ -82,3 +99,23 @@ done
   - ансамбль K учителей на test против одиночной модели;
   - один сид против усреднения 3 сидов (accuracy и NLL для `train_oof`).
 - [ ] Дистилляция студента на `train_oof` и сравнение с baseline по ≥3 сидам.
+
+### Борьба с переобучением (каждый пункт ≥3 сида, сравнивать acc + NLL / mean max prob на val)
+
+Только флаги:
+- [ ] Mixup: `task.linear_probing.mixup=true task.fine_tuning.mixup=true` (в `physio.yaml` выключен).
+- [ ] Маленькая голова: `task.classifier.pooling=last` / `last_avg` (сейчас `no`: голова на 526k параметров
+  при ~6.4k train-трайлов).
+- [ ] Короче или мягче FT: `task.fine_tuning.n_epochs` 5–10 (дефолт конфига 5, у нас 20), lr 5e-5,
+  weight_decay 0.05.
+- [ ] Только LP (`training_mode=lp`) как точка отсчёта.
+
+Правки кода:
+- [ ] LoRA на стадии ft: в `config_dt.yaml` есть `lora.enabled: True`, но `dt.py` её не применяет
+  (`get_lora_model` вызывается только в `downstream_tasks/train_core.py`).
+- [ ] EMA / SWA весов (`torch.optim.swa_utils.AveragedModel`).
+- [ ] Аугментации ЭЭГ: сдвиг или кроп по времени, масштаб амплитуды, шум, channel dropout вместе с позициями.
+- [ ] Layer-wise LR decay при FT.
+- [ ] Drop path в бэкбоне (сейчас в энкодере нет ни dropout, ни stochastic depth).
+- Label smoothing для учителей не использовать: учителя с ним хуже дистиллируют (Müller et al., 2019).
+  Для baseline и студента можно.

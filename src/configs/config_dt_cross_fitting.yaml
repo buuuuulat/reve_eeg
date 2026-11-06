@@ -19,9 +19,16 @@ cross_fitting:
   # ---- teachers ----
   selection_metric: balanced_acc # val metric used for early stopping / best checkpoint (as in dt.py)
   teacher_checkpoint: best # best: best-by-val weights predict the held-out fold | last: final weights
+  # last_stage: as in dt.py, the best checkpoint is searched within the last stage only (lp+ft -> best of ft)
+  # all_stages: best over lp and ft
+  checkpoint_scope: last_stage
 
   # ---- soft labels ----
-  temperature: 1.0 # soft_label = softmax(logits / T). Raw logits are always stored as well.
+  # auto_temperature: fit T on the out-of-fold logits (min NLL vs the true train labels) and use it for all
+  # soft labels. REVE is strongly overconfident on unseen subjects (T~13 on val for the baseline checkpoint),
+  # so without it the soft labels are almost one-hot. val/test are not used for fitting.
+  auto_temperature: true
+  temperature: 1.0 # used only when auto_temperature=false. Raw logits are always stored as well.
   # val/test always get ensemble soft labels (mean over the K teachers) in data/soft_labels/*.npz;
   # this flag only controls whether they are also written into the optional LMDB copy (save_dataset=true)
   soft_label_val_test: true

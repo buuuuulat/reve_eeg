@@ -64,12 +64,12 @@ torchrun --nproc_per_node=1 src/dt_cross_fitting.py \
 ```
 
 ```bash
-# lp+ft, 10 фолдов, своё имя прогона, температура 2 для soft_label
+# lp+ft, 10 фолдов, своё имя прогона, фиксированная температура 2 вместо автоподбора
 torchrun --nproc_per_node=1 src/dt_cross_fitting.py \
     task=physio training_mode=lp+ft \
     pretrained_path=hf:brain-bzh/reve-base +data_root=/path/to/data \
     cross_fitting.n_folds=10 \
-    cross_fitting.temperature=2.0 \
+    cross_fitting.auto_temperature=false cross_fitting.temperature=2.0 \
     cross_fitting.run_name=physio_teachers_lpft_k10
 ```
 
@@ -122,7 +122,9 @@ torchrun --nproc_per_node=1 src/dt_cross_fitting.py task=physio training_mode=lp
 | `fold_seed` | `${seed}` | seed разбиения на фолды |
 | `selection_metric` | `balanced_acc` | метрика на val для early stopping и выбора лучшего чекпойнта |
 | `teacher_checkpoint` | `best` | `best`: held-out предсказывают лучшие по val веса; `last`: финальные веса |
-| `temperature` | `1.0` | `soft_label = softmax(logits / T)`. Сырые логиты сохраняются всегда, температуру можно поменять потом |
+| `checkpoint_scope` | `last_stage` | `last_stage`: лучший чекпойнт ищется только в последней стадии, как в `dt.py` (при lp+ft это лучший в ft); `all_stages`: лучший за lp и ft |
+| `auto_temperature` | `true` | подбирать T минимизацией NLL на OOF-логитах по истинным train-меткам (val/test не используются). Статус печатается при старте, подобранная T пишется в лог, README и `manifest.json` |
+| `temperature` | `1.0` | фиксированная T, используется только при `auto_temperature=false`. `soft_label = softmax(logits / T)`; сырые логиты сохраняются всегда |
 | `save_teachers` | `true` | сохранять веса учителей |
 | `save_soft_labels` | `true` | сохранять soft labels в `data/soft_labels/*.npz` (основной результат) |
 | `save_dataset` | `false` | дополнительно сохранять полную копию LMDB с soft labels в каждой записи (только для `LMDBDataset`) |
@@ -254,15 +256,18 @@ model.load_state_dict(torch.load("runs/cross_fitting/physio_lp_5fold_seed42/mode
 
 - **`train_oof`**: точность OOF-предсказаний должна быть близка к val/test (~0.6), а не к 0.99. Это и есть
   нормальные soft targets.
-- **`mean max prob`**: средняя уверенность. Значение около 1.0 означает почти one-hot (тогда стоит
-  поднять `temperature`), около `1/C` означает, что учитель почти ничего не знает.
+- **`mean max prob`**: средняя уверенность. Значение около 1.0 означает почти one-hot, около `1/C` —
+  что учитель почти ничего не знает. С `auto_temperature` она должна быть близка к accuracy.
+- **Подобранная T** (README, `manifest.json` → `temperature`): для baseline-чекпойнта REVE на val получилось
+  T ≈ 13, то есть сеть сильно переуверена. Если T упёрлась в границу поиска (0.05 или 150), скрипт пишет
+  WARNING: значит, OOF-предсказания почти не несут информации.
 - **`norm. entropy`**: энтропия, нормированная на `log(C)`, от 0 (one-hot) до 1 (равномерное распределение).
 - **held-out по фолдам**: сильный разброс между фолдами говорит о том, что фолды неоднородны по субъектам.
 
 ## Отличия от `dt.py` и ограничения
 
-- **GradScaler при fp16 включён.** В `dt.py` он фактически выключен: там читается `config.get("torch_dtype")`
-  с верхнего уровня, а не `trainer.torch_dtype`.
+- **Обучение учителей совпадает с `dt.py`**: тот же `train_one_epoch`, GradScaler при fp16, dropout головы
+  по стадиям, выбор лучшего чекпойнта в последней стадии (`checkpoint_scope=last_stage`).
 - **Лучшие веса хранятся в памяти**, а не пишутся в `model_best.pth` в CWD. Hydra не меняет рабочую
   директорию (`hydra.job.chdir=false`), поэтому относительные пути (`.cache`, `output_root`) считаются от
   места запуска.

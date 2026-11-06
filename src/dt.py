@@ -46,6 +46,18 @@ def print(*args, **kwargs):
         bprint(*args, **kwargs)
 
 
+def classifier_dropout(args: DictConfig) -> float:
+    """Head dropout used at model construction: task.classifier.dropout > top-level dropout > 0."""
+    return float(args.task.classifier.get("dropout", args.get("dropout", 0.0)))
+
+
+def set_stage_dropout(model: ReveClassifier, current_cfg: DictConfig, args: DictConfig) -> float:
+    """Applies the stage dropout (task.<stage>.dropout, falls back to the classifier dropout) to the head."""
+    p = float(current_cfg.get("dropout", classifier_dropout(args)))
+    model.dropout.p = p  # the same nn.Dropout instance is used inside linear_head
+    return p
+
+
 ### MAIN
 
 
@@ -60,7 +72,7 @@ def train_stage(  # noqa: C901, PLR0912, PLR0913, PLR0915
 ):
     scaler = torch.amp.GradScaler(
         device=config.trainer.device,
-        enabled="cuda" in config.trainer.device and "16" in config.get("torch_dtype", "fp32"),
+        enabled="cuda" in config.trainer.device and config.trainer.get("torch_dtype", "fp32") in ("fp16", "float16"),
     )
     criterion = nn.CrossEntropyLoss()
     device = config.trainer.device
@@ -365,7 +377,7 @@ def main(args):  # noqa: C901, PLR0912, PLR0915
     if args.task.classifier.pooling == "no":
         out_shape = get_flattened_output_dim(args, n_timepoints, n_chans)
 
-    dropout = args.get("dropout", 0.0)
+    dropout = classifier_dropout(args)
 
     model = ReveClassifier(
         encoder=encoder,
@@ -418,6 +430,7 @@ def main(args):  # noqa: C901, PLR0912, PLR0915
             current_cfg = args.task.fine_tuning
         else:
             raise ValueError(f"Unknown sub-mode {mode}")
+        print(f"Head dropout for stage {mode}: {set_stage_dropout(og_model, current_cfg, args)}")
 
         if idr_torch.size > 1:
             find_unused = mode == "lp"
