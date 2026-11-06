@@ -22,7 +22,7 @@ uv run python preprocessing/preprocessing_physio.py \
 
 ## 2026-11-05 · Baseline (pre-fix `dt.py`), lp+ft, ft 20 epochs, 10 seeds
 
-Ran before the `dt.py` fixes in `db7cd39`: GradScaler was effectively off under fp16, head dropout was always 0.
+Ran before the `dt.py` fixes in `7bf7231`: GradScaler was effectively off under fp16, head dropout was always 0.
 Not comparable with runs on the current code.
 
 ```bash
@@ -54,12 +54,9 @@ Calibration of the same checkpoint (T fitted by NLL on val):
 The model is strongly overconfident on unseen subjects too (71% of val predictions have max prob > 0.99), so
 soft labels need temperature scaling (`auto_temperature` in `dt_cross_fitting.py`).
 
-## TODO
+## 2026-11-06 · Fixed `dt.py` + overfitting ablation, lp+ft, 3 seeds per run
 
-### 1. Full-data training on the fixed `dt.py`
-
-The changes are cumulative, so the effect of each one is visible. Use 3 seeds per run; check train accuracy as
-well (`src/eval_dt.py`) to see whether the train/test gap shrinks.
+Cumulative changes, so the effect of each one is visible.
 
 ```bash
 set -o pipefail
@@ -112,26 +109,58 @@ run physio_mixup_last_ft10_wd005 task.fine_tuning.n_epochs=10 \
   Overfitting shows as train acc ≈ 1 and conf ≈ 1 while val acc stays low and val overconfidence > 0.
   Re-plot any finished run: `uv run python src/training_plots.py outputs/<name>/seed0 --log logs/<name>_seed0.log`.
 
-| run | test | val | train |
-|---|---|---|---|
-| a) fixed, ft20 | | | |
-| b) + mixup | | | |
-| c) + `pooling=last` | | | |
-| d) + ft10 | | | |
-| e) + wd 0.05 | | | |
+**Results (RTX 5090, `runs/big_train_results/`).** Balanced accuracy mean ± std;
+train acc, val confidence (mean max prob), val NLL and T (fitted on val) at T=1 from `model_best.pth`.
+
+| run | test | val | train acc | val conf | val NLL | T |
+|---|---|---|---|---|---|---|
+| a) fixed, ft20 | 0.646 ± 0.013 | 0.592 ± 0.005 | 0.997 | 0.943 | 4.04 | 10.3 |
+| b) + mixup | 0.605 ± 0.014 | 0.560 ± 0.013 | 1.000 | 0.651 | 1.15 | 1.6 |
+| c) + `pooling=last` | 0.653 ± 0.015 | 0.604 ± 0.006 | 0.884 | 0.644 | 1.05 | 1.2 |
+| **d) + ft10** | **0.650 ± 0.002** | 0.602 ± 0.006 | 0.895 | 0.674 | 1.06 | 1.3 |
+| e) + wd 0.05 | 0.658 ± 0.000 | 0.600 ± 0.008 | 0.885 | 0.655 | 1.06 | 1.3 |
+
+- The fixes alone (a) give +0.025 over the old baseline (0.621) and match the paper (0.648).
+- Mixup with the huge head (b) is better calibrated but loses 0.04 accuracy; with `pooling=last` (c–e) it is
+  the best: train acc 0.99 → 0.89, T 10 → 1.3 (almost calibrated), same or better test.
+- c/d/e are equal within noise. FT 10 epochs is enough (checkpoints at FT epochs 4–8) and the most stable
+  across seeds; weight decay 0.05 changes nothing significant.
+- **Chosen config: d)** `task.fine_tuning.n_epochs=10 task.linear_probing.mixup=true
+  task.fine_tuning.mixup=true task.classifier.pooling=last`.
+- With `pooling=last` the LP stage barely learns (20 epochs, LP loss ≈ ln 4, val 0.33–0.35): about 1/3 of the
+  training time is spent for nothing.
+
+## TODO
+
+### 1. Follow-ups to the ablation
+
+- [ ] LP with `pooling=last`: try `training_mode=ft` (skip LP) and LP `task.linear_probing.optimizer.lr=5e-3`;
+  keep d) if neither helps.
+- [ ] Isolate the head: `pooling=last` without mixup (`run physio_last_ft10 task.fine_tuning.n_epochs=10
+  task.classifier.pooling=last`).
 
 ### 2. Cross-fitting teachers
 
-Use the best config from step 1, 5 folds, seeds 0–2 (`src/CROSS_FITTING.md`):
+Config d), 5 folds by subject, seeds 0–2 (`src/dt_cross_fitting.py`); then average the OOF probs over the seeds.
+Teachers start from the pretrained REVE (`hf:brain-bzh/reve-base`), never from the `dt.py` checkpoints above:
+those saw the whole train split, so their held-out predictions would leak.
 
 ```bash
-# add the overrides of the best run from step 1 after seed=$s
 for s in 0 1 2; do
   uv run torchrun --standalone --nproc_per_node=1 src/dt_cross_fitting.py \
     task=physio +data_root="$PWD/data/downstream" \
     pretrained_path=hf:brain-bzh/reve-base training_mode=lp+ft seed=$s \
-    2>&1 | tee logs/physio_cf5_seed$s.log || break
+    task.fine_tuning.n_epochs=10 task.linear_probing.mixup=true task.fine_tuning.mixup=true \
+    task.classifier.pooling=last cross_fitting.run_name=physio_cf5_mixup_last_ft10_seed$s \
+    2>&1 | tee logs/physio_cf5_mixup_last_ft10_seed$s.log || break
 done
 ```
 
-### 3. Student distillation on `train_oof`, compared with step 1 over ≥3 seeds
+- At start the log must show `Grouping train samples by subject ... 70 groups` (70 train subjects), plus
+  `Auto temperature: ON` and `Plots: ON`.
+- Output: `runs/cross_fitting/physio_cf5_mixup_last_ft10_seed<s>/` with `README.md` (per-fold metrics, fitted T,
+  soft-label quality), `models/fold_<i>/teacher.pth`, `plots/`, and `data/soft_labels/train_oof.npz`:
+  `ids` (= LMDB keys), `labels`, `logits`, `probs` (= softmax(logits / T), T fitted on the OOF logits), `fold`.
+  Join by key: `soft = dict(zip(z["ids"].tolist(), z["probs"]))`.
+
+### 3. Student distillation on `train_oof`, compared with config d) over ≥3 seeds
